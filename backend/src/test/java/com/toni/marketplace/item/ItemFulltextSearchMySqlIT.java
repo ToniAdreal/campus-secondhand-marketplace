@@ -2,6 +2,9 @@ package com.toni.marketplace.item;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -9,6 +12,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -37,6 +41,46 @@ import org.testcontainers.junit.jupiter.Testcontainers;
  * {@code MATCH}. The tests therefore seed without an outer transaction
  * (each save commits at once) and clean up in {@code @AfterEach},
  * mirroring {@code OrderDisputeTest} / {@code SavedSearchMatchMySqlIT}.
+ *
+ * <p>Backlog #435 — root cause of the #422 failure (CI run 45038439452,
+ * #422 tree 8bf5af0): the #422 premise was wrong, but not in the way it
+ * first looked. The MySQL 8.0 source
+ * ({@code storage/innobase/fts/fts0que.cc}: {@code fts_query_calculate_idf}
+ * and {@code fts_query_calculate_ranking}) scores a natural-language query
+ * as rank = sum over terms of freq * idf^2 with idf = log10(N / n), where
+ * N is the table's <em>estimated</em> row count
+ * ({@code dict_table_get_n_rows} returns {@code stat_n_rows}) and n the
+ * number of documents containing the term. That formula can never invert
+ * this corpus: the bike listing carries strictly more of every term than
+ * the lamp, with positive weights. What can tie the scores is N itself:
+ * a freshly created table starts with {@code stat_n_rows = 0}
+ * ({@code dict_stats_empty_table}), inserts do not update it
+ * synchronously, and the persistent-statistics recalculation runs on a
+ * background thread — so a query issued milliseconds after seeding (the
+ * failing test ran in 0.061 s) can read N = 0, giving idf = log10(0) =
+ * -inf for every term and rank = +inf for every matching document. Both
+ * rows then tie and the {@code i.id DESC} tiebreak puts the
+ * later-inserted lamp first — the same tie the "bike"-only query showed
+ * in #386. The production ORDER BY and the service hydration were both
+ * re-read this round and are correct; the corpus and the statistics were
+ * the degenerate part. The fix is at the seed layer: the test now seeds
+ * a corpus where every query term is in a minority of rows (five
+ * fillers containing neither term, so "bike" is 2 of 8 rows and "road"
+ * 1 of 8) and runs {@code ANALYZE TABLE item} after seeding, which
+ * recalculates the persistent statistics synchronously so N is the true
+ * row count instead of the stale zero. The scores are asserted directly,
+ * so a future tie fails here with the numbers visible instead of
+ * silently passing on the id tiebreak.
+ *
+ * <p>Measured on a real MySQL 8.0.46 (local, socket-only): the eight-row
+ * corpus scores bike 2.356095552444458 vs lamp 0.3624762296676636, the
+ * textbook and all five fillers exactly 0.0, and the production ORDER BY
+ * returns bike first — identical with and without ANALYZE TABLE on this
+ * build, which did not reproduce the N = 0 tie in any sequence tried
+ * (fresh table, delete-and-re-seed, immediate probe). ANALYZE TABLE stays
+ * because CI's {@code mysql:8.0} image is where the tie was observed
+ * (run 45038439452, ~2 s after the V76 table rebuild), and it is what
+ * forces the estimate true there.
  */
 @Testcontainers
 @SpringBootTest
@@ -54,6 +98,9 @@ class ItemFulltextSearchMySqlIT {
 
   @Autowired
   private CategoryRepository categories;
+
+  @Autowired
+  private JdbcTemplate jdbcTemplate;
 
   @AfterEach
   void cleanUp() {
@@ -74,24 +121,67 @@ class ItemFulltextSearchMySqlIT {
 
   @Test
   void fulltextSearch_returnsRelevanceOrderedMatches() {
-    // Two distinct terms, not one repeated term: MySQL 8.0 natural-language
-    // scoring does not rank a document higher for repeating one term twice —
-    // the "bike"-only query scored both listings equal (observed 2026-11-20,
-    // main runs 44678137904 / 44882267360), so the i.id DESC tiebreak put
-    // the later-inserted lamp first. With "road bike" the bike listing
-    // matches {road, bike} and the lamp only {bike}; per-term relevance
-    // contributions are non-negative and monotone in occurrences, so the
-    // bike listing must score strictly higher. The textbook matches
-    // neither term and is excluded.
-    listing("Vintage road bike", "Lightweight road bike, perfect for campus commuting", null);
-    listing("Desk lamp", "LED lamp, handy when fixing a bike at night", null);
-    listing("Calculus textbook", "Chapters on integrals and derivatives", null);
+    // Backlog #435: the corpus must genuinely separate the two matches
+    // under the true scoring formula (rank = sum of freq * idf^2, idf =
+    // log10(N / n) with N the table's estimated row count — see the class
+    // javadoc). The old 3-row corpus could not separate them, not because
+    // any term weighed negative, but because the query ran while the
+    // freshly created table's estimated row count was still 0, so every
+    // matching document scored +inf and the i.id DESC tiebreak decided.
+    // Five fillers containing neither term make "bike" 2 of 8 rows and
+    // "road" 1 of 8, and ANALYZE TABLE forces the statistics
+    // recalculation synchronously, so N is the true row count when the
+    // query runs. The textbook and the fillers match neither term and
+    // are excluded.
+    Item bike = listing("Vintage road bike",
+        "Lightweight road bike, perfect for campus commuting", null);
+    Item lamp = listing("Desk lamp", "LED lamp, handy for bike repairs", null);
+    Item textbook = listing("Calculus textbook", "Chapters on integrals and derivatives", null);
+    List<Item> fillers = List.of(
+        listing("Ceramic coffee mug", "Handmade mug for morning coffee", null),
+        listing("Wooden bookshelf", "Sturdy shelf for novels and magazines", null),
+        listing("Yoga mat", "Non-slip mat for morning stretches", null),
+        listing("Desk fan", "Quiet fan for summer study sessions", null),
+        listing("Water bottle", "Insulated bottle keeps drinks cold all day", null));
+
+    // Backlog #435: force the persistent-statistics recalculation now —
+    // the row-count estimate a fresh table carries is 0 until the
+    // background statistics thread runs, and the MATCH scores are
+    // computed from that estimate (see the class javadoc). Without this
+    // the query can run against N = 0 and tie every match at +inf.
+    jdbcTemplate.execute("ANALYZE TABLE item");
 
     Page<ItemDto> page = itemService.listItems(PageRequest.of(0, 20), null, "road bike");
 
     assertThat(page.getTotalElements()).isEqualTo(2);
     assertThat(page.getContent()).extracting(ItemDto::title)
         .containsExactly("Vintage road bike", "Desk lamp");
+
+    // Score-aware pin (backlog #435): the order above must come from the
+    // MATCH scores, not from the i.id DESC tiebreak. The probe reads the
+    // same natural-language scores the production query orders by.
+    Map<Long, Double> scores = jdbcTemplate.query(
+        "SELECT id, MATCH(title, description) AGAINST(? IN NATURAL LANGUAGE MODE) AS score "
+            + "FROM item",
+        ps -> ps.setString(1, "road bike"),
+        rs -> {
+          Map<Long, Double> byId = new LinkedHashMap<>();
+          while (rs.next()) {
+            byId.put(rs.getLong("id"), rs.getDouble("score"));
+          }
+          return byId;
+        });
+    assertThat(scores).as("MATCH scores for 'road bike': %s", scores).hasSize(8);
+    double bikeScore = scores.getOrDefault(bike.getId(), -1.0);
+    double lampScore = scores.getOrDefault(lamp.getId(), -1.0);
+    assertThat(bikeScore).as("bike listing MATCH score, scores=%s", scores)
+        .isGreaterThan(lampScore);
+    assertThat(lampScore).as("lamp MATCH score, scores=%s", scores).isGreaterThan(0.0);
+    assertThat(scores.getOrDefault(textbook.getId(), -1.0))
+        .as("textbook MATCH score, scores=%s", scores).isZero();
+    assertThat(fillers).allSatisfy(filler ->
+        assertThat(scores.getOrDefault(filler.getId(), -1.0))
+            .as("filler '%s' MATCH score, scores=%s", filler.getTitle(), scores).isZero());
   }
 
   @Test
