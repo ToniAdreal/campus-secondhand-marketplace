@@ -1,12 +1,15 @@
-import { useState } from 'react';
+import { type FormEvent, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useCategories } from '../api/categories';
 import {
   describeMarkSoldError,
+  describeUpdateItemError,
   listingPhotoUrls,
   useItem,
   useMarkSold,
   usePriceHistory,
   useSimilarItems,
+  useUpdateItem,
 } from '../api/items';
 import { describeOfferError, useCreateOffer } from '../api/offers';
 import { describeOrderError, useCreateOrder } from '../api/orders';
@@ -42,6 +45,20 @@ export default function ItemDetailPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const createOrder = useCreateOrder();
   const markSold = useMarkSold();
+  // Edit listing (backlog #436): the form opens prefilled from the
+  // loaded listing and only fires the categories query while open.
+  // The fields initialise on open (not on mount) so a refetch landing
+  // mid-edit never clobbers typed values, and reopening picks up the
+  // fresh values.
+  const [editOpen, setEditOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editCategoryId, setEditCategoryId] = useState('');
+  const [editFieldErrors, setEditFieldErrors] = useState<Record<string, string>>({});
+  const [editError, setEditError] = useState<string | null>(null);
+  const updateItem = useUpdateItem();
+  const categoriesQuery = useCategories({ enabled: editOpen });
   // Report dialog (backlog #160): local form state — reason defaults to
   // the first allowlisted value so the select always carries a valid
   // backend enum; on success the dialog is replaced by a plain
@@ -64,25 +81,39 @@ export default function ItemDetailPage() {
   if (isLoading) return <ListingDetailSkeleton />;
   if (isError || !data) return <p className="text-red-600">Item not found.</p>;
 
-  const isSeller = user !== null && user.id === data.sellerId;
+  // useItem returns the listing plus the detail GET's strong ETag
+  // (#166); the edit form sends it back as If-Match (#436).
+  const item = data.item;
+  const etag = data.etag;
+
+  const isSeller = user !== null && user.id === item.sellerId;
   const isAdmin = user !== null && user.roles.includes('ADMIN');
-  const canBuy = user !== null && !isSeller && data.status === 'AVAILABLE';
+  const canBuy = user !== null && !isSeller && item.status === 'AVAILABLE';
   // Mirrors the backend's ItemSecurity.canMarkSold: the listing's seller or
   // an ADMIN may mark it SOLD. SOLD is terminal server-side, so the button
   // is only offered on AVAILABLE/RESERVED listings.
   const canMarkSold =
     user !== null &&
     (isSeller || isAdmin) &&
-    (data.status === 'AVAILABLE' || data.status === 'RESERVED');
+    (item.status === 'AVAILABLE' || item.status === 'RESERVED');
+  // Edit (backlog #436): mirrors the backend's ItemSecurity.canEdit —
+  // the listing's seller or an ADMIN, on any status (title, description
+  // and category stay editable everywhere; only the price locks).
+  const canEdit = user !== null && (isSeller || isAdmin);
+  // Price lock (backlog #77): a RESERVED or SOLD listing has a buyer
+  // whose order snapshotted the price, so the price field is disabled
+  // and the 422 the server would answer is never reachable from here —
+  // the mapper still covers it for a status flip mid-edit.
+  const priceLocked = item.status === 'RESERVED' || item.status === 'SOLD';
   // Mirrors the backend's ItemSecurity.canAttachPhoto (which guards the
   // reorder endpoint): the listing's seller or an ADMIN may reorder the
   // gallery — and only when there is an order to change (2+ photos).
   const canReorderPhotos =
-    user !== null && (isSeller || isAdmin) && data.photos.length > 1;
+    user !== null && (isSeller || isAdmin) && item.photos.length > 1;
 
   const handleBuy = () => {
     setErrorMessage(null);
-    createOrder.mutate(data.id, {
+    createOrder.mutate(item.id, {
       onSuccess: (order) => navigate(`/orders/${order.id}`),
       onError: (error) => setErrorMessage(describeOrderError(error)),
     });
@@ -100,7 +131,7 @@ export default function ItemDetailPage() {
       return;
     }
     createOffer.mutate(
-      { itemId: data.id, priceCents },
+      { itemId: item.id, priceCents },
       {
         onSuccess: () => setOfferDone(true),
         onError: (error) => setOfferError(describeOfferError(error)),
@@ -111,7 +142,7 @@ export default function ItemDetailPage() {
   const handleReport = () => {
     setReportError(null);
     createReport.mutate(
-      { itemId: data.id, reason: reportReason, note: reportNote },
+      { itemId: item.id, reason: reportReason, note: reportNote },
       {
         onSuccess: () => {
           setReportOpen(false);
@@ -126,19 +157,101 @@ export default function ItemDetailPage() {
     setErrorMessage(null);
     // SOLD is terminal on the backend (no onward transition), so the
     // invalidated detail refetch shows SOLD and the button disappears.
-    markSold.mutate(data.id, {
+    markSold.mutate(item.id, {
       onError: (error) => setErrorMessage(describeMarkSoldError(error)),
     });
   };
 
+  // Edit listing (backlog #436): the form opens prefilled from the
+  // loaded listing. Validation copies the create form exactly (title
+  // required + ≤200 chars, description ≤5000, price > 0) so a seller
+  // sees the same rules in both places.
+  const openEdit = () => {
+    setEditTitle(item.title);
+    setEditDescription(item.description ?? '');
+    setEditPrice((item.priceCents / 100).toFixed(2));
+    setEditCategoryId(item.categoryId != null ? String(item.categoryId) : '');
+    setEditFieldErrors({});
+    setEditError(null);
+    setEditOpen(true);
+  };
+
+  function validateEdit(): Record<string, string> {
+    const errors: Record<string, string> = {};
+    if (editTitle.trim() === '') {
+      errors.title = 'Title is required.';
+    } else if (editTitle.trim().length > 200) {
+      errors.title = 'Title must be at most 200 characters.';
+    }
+    if (editDescription.length > 5000) {
+      errors.description = 'Description must be at most 5000 characters.';
+    }
+    if (!priceLocked) {
+      const dollars = Number(editPrice.trim());
+      if (editPrice.trim() === '' || !Number.isFinite(dollars)) {
+        errors.price = 'Enter a price in USD, e.g. 12.50.';
+      } else if (dollars <= 0) {
+        errors.price = 'Price must be greater than 0.';
+      }
+    }
+    return errors;
+  }
+
+  const handleEditSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const errors = validateEdit();
+    setEditFieldErrors(errors);
+    setEditError(null);
+    if (Object.keys(errors).length > 0) return;
+
+    // Partial update: only the fields that actually changed ride along
+    // (the backend leaves omitted fields untouched), and the detail
+    // GET's ETag rides as If-Match when the response carried one.
+    const input: {
+      title?: string;
+      description?: string;
+      priceCents?: number;
+      categoryId?: number | null;
+      etag?: string | null;
+    } = { etag };
+    if (editTitle.trim() !== item.title) input.title = editTitle.trim();
+    if (editDescription !== (item.description ?? '')) input.description = editDescription;
+    if (!priceLocked) {
+      const priceCents = Math.round(Number(editPrice.trim()) * 100);
+      if (priceCents !== item.priceCents) input.priceCents = priceCents;
+    }
+    const selectedCategory = editCategoryId === '' ? null : Number(editCategoryId);
+    if (selectedCategory !== null && selectedCategory !== item.categoryId) {
+      input.categoryId = selectedCategory;
+    }
+    updateItem.mutate(
+      { itemId: item.id, input },
+      {
+        onSuccess: () => setEditOpen(false),
+        onError: (error) => setEditError(describeUpdateItemError(error)),
+      },
+    );
+  };
+
+  // The save button stays disabled until something actually changed,
+  // so opening the form and saving immediately never fires a no-op
+  // PATCH (the backend would answer 200 with nothing to do).
+  const editChanged =
+    editTitle.trim() !== item.title ||
+    editDescription !== (item.description ?? '') ||
+    (!priceLocked &&
+      Number.isFinite(Number(editPrice.trim())) &&
+      Math.round(Number(editPrice.trim()) * 100) !== item.priceCents) ||
+    (editCategoryId !== '' && Number(editCategoryId) !== item.categoryId);
+
   return (
     <article className="rounded-lg bg-white p-6 shadow-sm">
-      <h1 className="text-2xl font-bold">{data.title}</h1>
+      <h1 className="text-2xl font-bold">{item.title}</h1>
       <div className="mt-4">
-        <ListingGallery title={data.title} photoUrls={listingPhotoUrls(data)} />
+        <ListingGallery title={item.title} photoUrls={listingPhotoUrls(item)} />
       </div>
-      {canReorderPhotos && <GalleryOrderEditor itemId={data.id} photos={data.photos} />}
-      <p className="mt-2 text-lg">¥{(data.priceCents / 100).toFixed(2)}</p>
+      {canReorderPhotos && <GalleryOrderEditor itemId={item.id} photos={item.photos} />}
+      <p className="mt-2 text-lg">¥{(item.priceCents / 100).toFixed(2)}</p>
       {Array.isArray(priceHistory) && priceHistory.length > 0 && (
         <section aria-label="Price history" className="mt-2">
           <h2 className="text-sm font-semibold">Price history</h2>
@@ -152,23 +265,135 @@ export default function ItemDetailPage() {
           </ul>
         </section>
       )}
-      <p className="mt-4 whitespace-pre-wrap text-neutral-700">{data.description}</p>
+      <p className="mt-4 whitespace-pre-wrap text-neutral-700">{item.description}</p>
       <span className="mt-4 inline-block rounded bg-neutral-200 px-2 py-0.5 text-xs">
-        {data.status}
+        {item.status}
       </span>{' '}
-      <FavoriteButton itemId={data.id} />
-      {data.sellerUsername && (
+      <FavoriteButton itemId={item.id} />
+      {item.sellerUsername && (
         <p className="mt-2 text-sm text-neutral-600">
           Sold by{' '}
-          <Link to={`/seller/${data.sellerId}`} className="text-blue-600 hover:underline">
-            {data.sellerUsername}
+          <Link to={`/seller/${item.sellerId}`} className="text-blue-600 hover:underline">
+            {item.sellerUsername}
           </Link>
         </p>
       )}
-      {data.viewCount != null && (
+      {item.viewCount != null && (
         <p className="mt-1 text-sm text-neutral-500">
-          {data.viewCount} {data.viewCount === 1 ? 'view' : 'views'}
+          {item.viewCount} {item.viewCount === 1 ? 'view' : 'views'}
         </p>
+      )}
+
+      {canEdit && editOpen && (
+        <form
+          onSubmit={handleEditSubmit}
+          className="mt-6 space-y-4 rounded-lg border border-neutral-200 bg-neutral-50 p-4"
+          noValidate
+        >
+          <h2 className="text-sm font-semibold">Edit listing</h2>
+          <div>
+            <label htmlFor="edit-title" className="mb-1 block text-sm font-medium">
+              Title
+            </label>
+            <input
+              id="edit-title"
+              type="text"
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-sky-500 focus:outline-none"
+              placeholder="e.g. Used road bike"
+            />
+            {editFieldErrors.title && (
+              <p className="mt-1 text-sm text-red-600">{editFieldErrors.title}</p>
+            )}
+          </div>
+          <div>
+            <label htmlFor="edit-description" className="mb-1 block text-sm font-medium">
+              Description <span className="font-normal text-neutral-500">(optional)</span>
+            </label>
+            <textarea
+              id="edit-description"
+              rows={4}
+              value={editDescription}
+              onChange={(e) => setEditDescription(e.target.value)}
+              className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-sky-500 focus:outline-none"
+              placeholder="Condition, pickup location, …"
+            />
+            {editFieldErrors.description && (
+              <p className="mt-1 text-sm text-red-600">{editFieldErrors.description}</p>
+            )}
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <label htmlFor="edit-price" className="mb-1 block text-sm font-medium">
+                Price (USD)
+              </label>
+              <input
+                id="edit-price"
+                type="text"
+                inputMode="decimal"
+                value={editPrice}
+                onChange={(e) => setEditPrice(e.target.value)}
+                disabled={priceLocked}
+                className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-sky-500 focus:outline-none disabled:opacity-50"
+                placeholder="12.50"
+              />
+              {priceLocked && (
+                <p className="mt-1 text-sm text-neutral-500">
+                  The price is locked while this listing has a buyer.
+                </p>
+              )}
+              {editFieldErrors.price && (
+                <p className="mt-1 text-sm text-red-600">{editFieldErrors.price}</p>
+              )}
+            </div>
+            <div>
+              <label htmlFor="edit-category" className="mb-1 block text-sm font-medium">
+                Category <span className="font-normal text-neutral-500">(optional)</span>
+              </label>
+              <select
+                id="edit-category"
+                value={editCategoryId}
+                onChange={(e) => setEditCategoryId(e.target.value)}
+                disabled={categoriesQuery.isLoading || categoriesQuery.isError}
+                className="w-full rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm shadow-sm focus:border-sky-500 focus:outline-none"
+              >
+                <option value="">No category</option>
+                {(categoriesQuery.data ?? []).map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              {categoriesQuery.isError && (
+                <p className="mt-1 text-sm text-neutral-500">
+                  Couldn&apos;t load categories — you can still edit without one.
+                </p>
+              )}
+            </div>
+          </div>
+          {editError && (
+            <p role="alert" className="text-sm text-red-600">
+              {editError}
+            </p>
+          )}
+          <div className="flex gap-3">
+            <button
+              type="submit"
+              disabled={updateItem.isLoading || !editChanged}
+              className="rounded bg-blue-600 px-4 py-1.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              {updateItem.isLoading ? 'Saving…' : 'Save changes'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditOpen(false)}
+              className="rounded bg-neutral-200 px-4 py-1.5 text-sm font-medium text-neutral-800 hover:bg-neutral-300"
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
       )}
 
       <div className="mt-6">
@@ -182,8 +407,8 @@ export default function ItemDetailPage() {
             {createOrder.isLoading ? 'Placing order…' : 'Buy now'}
           </button>
         )}
-        {canBuy && <AddToCartButton item={data} />}
-        {!user && data.status === 'AVAILABLE' && (
+        {canBuy && <AddToCartButton item={item} />}
+        {!user && item.status === 'AVAILABLE' && (
           <p className="text-sm text-neutral-600">
             <Link to="/login" className="text-blue-600 hover:underline">
               Log in
@@ -244,6 +469,17 @@ export default function ItemDetailPage() {
             <p className="mt-2 text-sm text-neutral-500">
               Sold is final on this demo — the listing stops being offered.
             </p>
+          </div>
+        )}
+        {canEdit && !editOpen && (
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={openEdit}
+              className="rounded bg-neutral-200 px-5 py-2 font-medium text-neutral-800 hover:bg-neutral-300"
+            >
+              Edit listing
+            </button>
           </div>
         )}
         {errorMessage && (
@@ -330,7 +566,7 @@ export default function ItemDetailPage() {
 
       {user && (
         <div className="mt-8 border-t pt-6">
-          <MessageThread itemId={data.id} sellerId={data.sellerId} />
+          <MessageThread itemId={item.id} sellerId={item.sellerId} />
         </div>
       )}
 

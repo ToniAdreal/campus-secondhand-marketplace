@@ -343,11 +343,27 @@ export function useItemSuggestions(q: string, enabled = true) {
   });
 }
 
+/**
+ * The detail GET's payload plus the strong ETag it served (backlog
+ * #166): the edit form sends the ETag back as If-Match (#425/#436),
+ * so a listing changed elsewhere answers 412 instead of silently
+ * overwriting. Null when the response carries no ETag (a mocked
+ * response in tests, or a cache that strips it) — the edit then
+ * stays unconditional, exactly as the #425 contract allows.
+ */
+export interface ItemDetail {
+  item: Item;
+  etag: string | null;
+}
+
 export function useItem(id: number) {
   return useQuery({
     queryKey: itemKeys.detail(id),
     queryFn: () =>
-      api.get<ApiResponse<Item>>(`/items/${id}`).then((res) => res.data.data),
+      api.get<ApiResponse<Item>>(`/items/${id}`).then((res) => ({
+        item: res.data.data,
+        etag: res.headers?.get?.('etag') ?? null,
+      })),
   });
 }
 
@@ -571,6 +587,87 @@ export function useMarkSold() {
       api
         .patch<ApiResponse<Item>>(`/items/${itemId}/status`, { status: 'SOLD' })
         .then((res) => res.data.data),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: itemKeys.all });
+    },
+  });
+}
+
+/**
+ * PATCH /api/items/{id} (backlog #436): the editable fields of a
+ * listing. Every field is optional on the wire — the backend leaves
+ * an omitted field untouched (partial update) — so callers send only
+ * the fields that actually changed; a category the caller cannot
+ * clear is simply omitted (the backend deliberately offers no
+ * category-clear on this endpoint). `etag` carries the detail GET's
+ * strong ETag (#166) and is sent as If-Match when present; a missing
+ * one keeps the unconditional behaviour (#425).
+ */
+export interface UpdateListingInput {
+  title?: string;
+  description?: string;
+  priceCents?: number;
+  categoryId?: number | null;
+  /** Strong ETag from the detail GET; sent as If-Match when present. */
+  etag?: string | null;
+}
+
+export function updateItem(itemId: number, input: UpdateListingInput): Promise<Item> {
+  const { etag, ...body } = input;
+  return api
+    .patch<ApiResponse<Item>>(
+      `/items/${itemId}`,
+      body,
+      etag ? { headers: { 'If-Match': etag } } : undefined,
+    )
+    .then((res) => res.data.data);
+}
+
+/**
+ * Maps a failed PATCH /api/items/{id} to a user-facing message
+ * (backlog #436). The backend speaks the {code,message,data}
+ * envelope; a 412 means the detail GET's ETag went stale (someone
+ * else edited the listing first) and nothing was applied, and a 422
+ * means the price is locked while the listing has a buyer (#77) —
+ * the form never sends a status, so no other 422 meaning applies
+ * to this call. A 400 (blank/oversize title, non-positive price)
+ * falls through to the server's own message: the form validates
+ * those client-side first, so a 400 here is already unexpected.
+ */
+export function describeUpdateItemError(error: unknown): string {
+  const response = (error as { response?: { data?: { code?: number; message?: string } } })
+    .response;
+  const code = response?.data?.code;
+  const message = response?.data?.message ?? '';
+  if (code === 412 || /listing was modified/i.test(message)) {
+    return 'This listing was modified — reload and retry.';
+  }
+  if (code === 422 || /price is locked/i.test(message)) {
+    return 'The price is locked while this listing has a buyer — you can still edit the title, description and category.';
+  }
+  if (code === 403) {
+    return 'Only the seller (or an admin) can edit this listing.';
+  }
+  if (code === 401) {
+    return 'Please log in to edit this listing.';
+  }
+  if (code === 404) {
+    return 'This listing no longer exists.';
+  }
+  return message || 'Something went wrong. Please try again.';
+}
+
+/**
+ * PATCH /api/items/{id} — the seller (or an ADMIN) edits a listing
+ * (backlog #436). On success the whole `items` subtree is invalidated
+ * rather than patched: the detail refetch carries the new values and
+ * a fresh ETag, and the list rows pick the edit up too.
+ */
+export function useUpdateItem() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { itemId: number; input: UpdateListingInput }) =>
+      updateItem(input.itemId, input.input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: itemKeys.all });
     },

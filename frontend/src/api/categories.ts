@@ -24,12 +24,15 @@ export const categoryKeys = {
  * Powers the category dropdown on the create-listing form and the category
  * filter on the browse page. Requires a signed-in user, like every non-auth API.
  */
-export function useCategories() {
+export function useCategories(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: categoryKeys.all,
     queryFn: () =>
       api.get<ApiResponse<Category[]>>('/categories').then((res) => res.data.data),
     staleTime: 10 * 60_000, // taxonomy changes rarely; don't refetch on every visit
+    // The detail page's edit form (#436) gates this on the form being
+    // open, so anonymous and non-editing visitors never fire the call.
+    enabled: options?.enabled ?? true,
   });
 }
 

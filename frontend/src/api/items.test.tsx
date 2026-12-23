@@ -8,12 +8,15 @@ import {
   describePublishError,
   describeRenewError,
   describeReorderPhotosError,
+  describeUpdateItemError,
   flattenCursorPages,
   isListingExpired,
   isListingExpiringSoon,
   itemKeys,
   listingPhotoUrls,
   publishListing,
+  updateItem,
+  useItem,
   useItems,
   useItemsCursor,
   useItemSuggestions,
@@ -24,6 +27,7 @@ import {
 
 const getSpy = vi.spyOn(api, 'get');
 const postSpy = vi.spyOn(api, 'post');
+const patchSpy = vi.spyOn(api, 'patch');
 
 function envelopePage() {
   return {
@@ -429,6 +433,123 @@ describe('describePublishError', () => {
     ['empty object', {}, 'Something went wrong. Please try again.'],
   ])('%s', (_label, error, expected) => {
     expect(describePublishError(error)).toBe(expected);
+  });
+});
+
+describe('useItem detail ETag (backlog #436)', () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  const fakeItem = {
+    id: 7,
+    title: 'Used bike',
+    description: 'Rides fine',
+    priceCents: 12000,
+    status: 'AVAILABLE',
+    sellerId: 3,
+    sellerUsername: 'seller',
+    categoryId: null,
+    categoryName: null,
+    photoUrl: null,
+    photos: [],
+  } as Item;
+
+  function envelopeWithHeaders(data: unknown, etag: string | null) {
+    return {
+      data: { code: 0, message: 'ok', data },
+      headers: etag === null ? undefined : new Headers({ etag }),
+    } as never;
+  }
+
+  it('carries the detail GET strong ETag alongside the listing', async () => {
+    getSpy.mockResolvedValue(envelopeWithHeaders(fakeItem, '"v1"'));
+
+    const { result } = renderHook(() => useItem(7), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({ item: fakeItem, etag: '"v1"' });
+  });
+
+  it('reports a null ETag when the response carries none (mocked responses, stripped caches)', async () => {
+    getSpy.mockResolvedValue(envelopeWithHeaders(fakeItem, null));
+
+    const { result } = renderHook(() => useItem(7), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({ item: fakeItem, etag: null });
+  });
+});
+
+describe('updateItem request (backlog #436)', () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('PATCHes the changed fields and sends the ETag as If-Match', async () => {
+    patchSpy.mockResolvedValue({ data: { code: 0, message: 'ok', data: {} } } as never);
+
+    await updateItem(7, { title: 'New title', etag: '"v1"' });
+
+    expect(patchSpy).toHaveBeenCalledWith(
+      '/items/7',
+      { title: 'New title' },
+      { headers: { 'If-Match': '"v1"' } },
+    );
+  });
+
+  it('stays unconditional when no ETag is available', async () => {
+    patchSpy.mockResolvedValue({ data: { code: 0, message: 'ok', data: {} } } as never);
+
+    await updateItem(7, { title: 'New title' });
+
+    expect(patchSpy).toHaveBeenCalledWith('/items/7', { title: 'New title' }, undefined);
+  });
+
+  it('never sends the ETag in the body', async () => {
+    patchSpy.mockResolvedValue({ data: { code: 0, message: 'ok', data: {} } } as never);
+
+    await updateItem(7, { priceCents: 9900, etag: '"v2"' });
+
+    const body = patchSpy.mock.calls[0][1] as Record<string, unknown>;
+    expect(body).toEqual({ priceCents: 9900 });
+    expect(body).not.toHaveProperty('etag');
+  });
+});
+
+describe('describeUpdateItemError', () => {
+  // Backlog #436: same matrix discipline as the sibling mappers —
+  // every branch plus the envelope-shape edges. The 412 branch fires
+  // on the code alone and on the #425 message alone (case-insensitive,
+  // substring); the 422 branch fires on the code alone (the form never
+  // sends a status, so a 422 on this call is always the #77 price
+  // lock) and on the price-lock message alone; a response without
+  // data, data without a message, and no envelope at all all fall
+  // through to the generic copy, while a server message on an unknown
+  // code is kept verbatim.
+  function envelopeError(code: number, message: string) {
+    return { response: { data: { code, message } } };
+  }
+
+  it.each([
+    ['stale validator', envelopeError(412, 'raw'), 'This listing was modified — reload and retry.'],
+    ['stale-validator message alone', envelopeError(500, 'listing was modified — reload and retry'), 'This listing was modified — reload and retry.'],
+    ['stale-validator message, case-insensitive', envelopeError(500, 'LISTING WAS MODIFIED'), 'This listing was modified — reload and retry.'],
+    ['first branch wins over 422', envelopeError(422, 'listing was modified — reload and retry'), 'This listing was modified — reload and retry.'],
+    ['price lock', envelopeError(422, 'raw'), 'The price is locked while this listing has a buyer — you can still edit the title, description and category.'],
+    ['price-lock message alone', envelopeError(500, 'price is locked while the listing has a buyer'), 'The price is locked while this listing has a buyer — you can still edit the title, description and category.'],
+    ['forbidden', envelopeError(403, 'raw'), 'Only the seller (or an admin) can edit this listing.'],
+    ['anonymous', envelopeError(401, 'raw'), 'Please log in to edit this listing.'],
+    ['gone', envelopeError(404, 'raw'), 'This listing no longer exists.'],
+    ['unknown code keeps the server message', envelopeError(500, 'database unavailable'), 'database unavailable'],
+    ['unknown code with an empty message falls back', envelopeError(500, ''), 'Something went wrong. Please try again.'],
+    ['message without a code keeps the server message', { response: { data: { message: 'database unavailable' } } }, 'database unavailable'],
+    ['response without data falls back', { response: {} }, 'Something went wrong. Please try again.'],
+    ['data without a message falls back', { response: { data: { code: 500 } } }, 'Something went wrong. Please try again.'],
+    ['no envelope at all', new Error('boom'), 'Something went wrong. Please try again.'],
+    ['empty object', {}, 'Something went wrong. Please try again.'],
+  ])('%s', (_label, error, expected) => {
+    expect(describeUpdateItemError(error)).toBe(expected);
   });
 });
 
