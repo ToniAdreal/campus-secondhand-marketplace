@@ -101,6 +101,41 @@ public enum AuditAction {
    */
   PASSKEY_REMOVED,
   /**
+   * The account holder revoked one of their sessions
+   * ({@code AuthService.revokeSession}, backlog #437). Actor is the
+   * revoking holder; target is the revoked family's live
+   * {@code refresh_token} row (target type {@code SESSION}). An
+   * idempotent re-revoke of an already-dead family (no live row —
+   * expired) writes no row, and a refused revoke (unknown or
+   * another user's family, 404) writes none.
+   */
+  SESSION_REVOKED,
+  /**
+   * The account holder revoked every other session at once
+   * ({@code AuthService.revokeOtherSessions}, backlog #437) — the
+   * "sign out everywhere else" action. Actor is the revoking holder;
+   * one row is written per revoked family, each targeting that
+   * family's live {@code refresh_token} row, inside the revoke
+   * transaction. The trusted-device rows the same call deletes as a
+   * side effect stay silent (see {@code revokeOtherSessions}):
+   * only the sessions are trailed. A call that revokes nothing
+   * writes no row. Deliberately NOT used for the oldest-session
+   * eviction ({@code AuthService.enforceSessionLimit}, backlog
+   * #191): eviction is a login-caused system transition whose
+   * record is its {@code SESSION_EVICTED} notification, and
+   * stamping the holder as the actor of an eviction would falsify
+   * the trail — the same rule that keeps stale-order expiry off it.
+   */
+  SESSIONS_REVOKED_OTHERS,
+  /**
+   * The account holder deleted one of their trusted devices
+   * ({@code AuthService.revokeTrustedDevice}, backlog #437). Actor
+   * is the holder; target is the deleted {@code trusted_device} row
+   * (target type {@code TRUSTED_DEVICE}). A refused delete (unknown
+   * or another user's device, 404) writes no row.
+   */
+  TRUSTED_DEVICE_REMOVED,
+  /**
    * The buyer paid a PENDING order ({@code OrderService.pay}, backlog
    * #122). Actor is the buyer — the money-moving transition PENDING → PAID.
    * An idempotent re-pay writes no second row, and a declined capture

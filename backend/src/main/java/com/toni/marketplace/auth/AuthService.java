@@ -2480,13 +2480,38 @@ public class AuthService {
    * filter's family check reads the family as dead), so revoking the
    * caller's own current session signs it out immediately — the dead
    * refresh cookie 401s and the SPA re-logs-in.
+   *
+   * <p>Backlog #437: the revoke is a sensitive transition — one
+   * {@code SESSION_REVOKED} audit row is appended inside this
+   * transaction, targeting the family's live {@code refresh_token} row
+   * (the audit table carries no FKs, so the row survives the delete
+   * below). A family with no live row is already dead (expired) — a
+   * re-revoke of it writes no row.
    */
   @Transactional
   public void revokeSession(long userId, String familyJti) {
     if (!jwt.familyBelongsToUser(userId, familyJti)) {
       throw new ResponseStatusException(HttpStatus.NOT_FOUND, "session not found");
     }
+    Long liveRowId = liveRowIdOfFamily(userId, familyJti);
     jwt.revokeFamily(familyJti);
+    if (liveRowId != null) {
+      audit().record(userId, AuditAction.SESSION_REVOKED, AuditTargetType.SESSION, liveRowId);
+    }
+  }
+
+  /**
+   * The live {@code refresh_token} row id of one family, or {@code null}
+   * when the family holds no live row (already dead — expired, or its
+   * rows were deleted by an earlier revoke). Backlog #437: the audit
+   * target for a session revoke.
+   */
+  private Long liveRowIdOfFamily(long userId, String familyJti) {
+    return jwt.liveSessionTokens(userId, clock.instant()).stream()
+        .filter(row -> row.getFamilyJti().equals(familyJti))
+        .map(RefreshToken::getId)
+        .findFirst()
+        .orElse(null);
   }
 
   /**
@@ -2523,8 +2548,10 @@ public class AuthService {
    * hash only — a rotated-out token identifies nothing worth keeping).
    * An absent or unknown trusted cookie keeps no trust, mirroring the
    * session rule. The returned count stays the SESSION count of the
-   * original contract; trust revocation is a silent side effect, like
-   * the session families' own.
+   * original contract; trust revocation is a silent side effect — the
+   * deleted trust rows write no audit row, unlike the session
+   * families (backlog #437: one {@code SESSIONS_REVOKED_OTHERS} row
+   * per revoked family, inside this transaction).
    */
   @Transactional
   public int revokeOtherSessions(long userId, String presentedRefreshToken,
@@ -2537,12 +2564,27 @@ public class AuthService {
     String currentFamily = (presentedRefreshToken == null || presentedRefreshToken.isBlank())
         ? null
         : jwt.sessionFamilyOfToken(presentedRefreshToken).orElse(null);
-    List<String> otherFamilies = jwt.liveSessionTokens(userId, now).stream()
+    List<RefreshToken> live = jwt.liveSessionTokens(userId, now);
+    List<String> otherFamilies = live.stream()
         .map(RefreshToken::getFamilyJti)
         .distinct()
         .filter(family -> !family.equals(currentFamily))
         .toList();
-    otherFamilies.forEach(jwt::revokeFamily);
+    for (String family : otherFamilies) {
+      Long liveRowId = live.stream()
+          .filter(row -> row.getFamilyJti().equals(family))
+          .map(RefreshToken::getId)
+          .findFirst()
+          .orElse(null);
+      jwt.revokeFamily(family);
+      // Backlog #437: one SESSIONS_REVOKED_OTHERS row per revoked
+      // family, inside this transaction — the row targets the family's
+      // live refresh_token row and survives its delete (no FKs).
+      if (liveRowId != null) {
+        audit().record(userId, AuditAction.SESSIONS_REVOKED_OTHERS,
+            AuditTargetType.SESSION, liveRowId);
+      }
+    }
     if (trustedDevicesAvailable()) {
       String keepHash = (presentedTrustedToken == null || presentedTrustedToken.isBlank())
           ? null : JwtTokenService.sha256Hex(presentedTrustedToken);
@@ -2577,6 +2619,11 @@ public class AuthService {
    * nothing at the next login. An unknown id — or one belonging to
    * another user — is 404 (no cross-user oracle), mirroring
    * {@link #revokeSession}.
+   *
+   * <p>Backlog #437: the delete is a sensitive transition — one
+   * {@code TRUSTED_DEVICE_REMOVED} audit row is appended inside this
+   * transaction, targeting the deleted {@code trusted_device} row
+   * (the audit table carries no FKs, so the row survives the delete).
    */
   @Transactional
   public void revokeTrustedDevice(long userId, long deviceId) {
@@ -2585,6 +2632,8 @@ public class AuthService {
       throw new ResponseStatusException(HttpStatus.NOT_FOUND, "trusted device not found");
     }
     trustedDevices.deleteById(deviceId);
+    audit().record(userId, AuditAction.TRUSTED_DEVICE_REMOVED,
+        AuditTargetType.TRUSTED_DEVICE, deviceId);
   }
 
   /**

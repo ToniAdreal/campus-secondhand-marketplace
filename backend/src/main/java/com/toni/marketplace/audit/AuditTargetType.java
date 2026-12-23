@@ -27,5 +27,21 @@ public enum AuditTargetType {
   /** An {@code item} row (listing hidden by a moderation action, backlog #397). */
   ITEM,
   /** A {@code dispute_evidence} row (evidence upload/delete audit, backlog #413). */
-  DISPUTE_EVIDENCE
+  DISPUTE_EVIDENCE,
+  /**
+   * A {@code refresh_token} row (session revocation audit, backlog #437).
+   * The id is the live row of the revoked family — the row itself is
+   * deleted by the revoke, and the trail row survives precisely because
+   * the audit table carries no foreign keys (the {@code CATEGORY_DELETED}
+   * rule). A family with no live row (already dead — expired) writes no
+   * row, so a SESSION row always points at a row that was live when the
+   * revoke happened.
+   */
+  SESSION,
+  /**
+   * A {@code trusted_device} row (trusted-device delete audit, backlog
+   * #437). Same no-FK survival rule as {@link #SESSION}: the device row
+   * is deleted by the revoke and the trail row outlives it.
+   */
+  TRUSTED_DEVICE
 }

@@ -136,6 +136,9 @@ export const AUDIT_ACTIONS = [
   'TOTP_ENABLED',
   'TOTP_DISABLED',
   'RECOVERY_CODES_REGENERATED',
+  'SESSION_REVOKED',
+  'SESSIONS_REVOKED_OTHERS',
+  'TRUSTED_DEVICE_REMOVED',
   'ORDER_PAID',
   'ORDER_CANCELLED',
   'ORDER_COMPLETED',
@@ -164,7 +167,7 @@ export const AUDIT_ACTIONS = [
 ] as const;
 
 /** Allowlisted AuditTargetType values (backend enum, source of truth). */
-export const AUDIT_TARGET_TYPES = ['USER', 'ORDER', 'CATEGORY', 'WEBHOOK_EVENT', 'OFFER', 'REVIEW', 'PAYOUT', 'REPORT', 'ITEM', 'DISPUTE_EVIDENCE'] as const;
+export const AUDIT_TARGET_TYPES = ['USER', 'ORDER', 'CATEGORY', 'WEBHOOK_EVENT', 'OFFER', 'REVIEW', 'PAYOUT', 'REPORT', 'ITEM', 'DISPUTE_EVIDENCE', 'SESSION', 'TRUSTED_DEVICE'] as const;
 
 export interface AuditLogFilters {
   actorUserId?: number | null;

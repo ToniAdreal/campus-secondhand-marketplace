@@ -52,7 +52,16 @@ import org.springframework.transaction.annotation.Transactional;
  * #413): {@code DISPUTE_EVIDENCE_UPLOADED} /
  * {@code DISPUTE_EVIDENCE_DELETED} from {@code DisputeEvidenceService}
  * — actor is the uploader/remover, target is the evidence row id
- * (the row stores no file bytes and no {@code /uploads/} URL).
+ * (the row stores no file bytes and no {@code /uploads/} URL), and
+ * the session revocations (backlog #437): {@code SESSION_REVOKED} /
+ * {@code SESSIONS_REVOKED_OTHERS} from {@code AuthService} — actor is
+ * the revoking holder, target is the revoked family's live
+ * {@code refresh_token} row — plus {@code TRUSTED_DEVICE_REMOVED}
+ * from {@code AuthService.revokeTrustedDevice}, target is the deleted
+ * {@code trusted_device} row. The oldest-session eviction (backlog
+ * #191) deliberately writes none: its {@code SESSION_EVICTED}
+ * notification is the record, and eviction is a login-caused system
+ * transition with no human actor to attribute.
  * The read side landed in backlog #109:
  * {@link #listAuditLog} behind {@code GET /api/admin/audit-log}, and the
  * CSV export in backlog #232 ({@link #exportAuditLog} behind

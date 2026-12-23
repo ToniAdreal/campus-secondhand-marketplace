@@ -150,6 +150,9 @@ describe('admin query keys', () => {
       'TOTP_ENABLED',
       'TOTP_DISABLED',
       'RECOVERY_CODES_REGENERATED',
+      'SESSION_REVOKED',
+      'SESSIONS_REVOKED_OTHERS',
+      'TRUSTED_DEVICE_REMOVED',
       'ORDER_PAID',
       'ORDER_CANCELLED',
       'ORDER_COMPLETED',
@@ -176,7 +179,7 @@ describe('admin query keys', () => {
       'CATEGORY_DELETED',
       'WEBHOOK_EVENT_REPLAYED',
     ]);
-    expect(AUDIT_TARGET_TYPES).toEqual(['USER', 'ORDER', 'CATEGORY', 'WEBHOOK_EVENT', 'OFFER', 'REVIEW', 'PAYOUT', 'REPORT', 'ITEM', 'DISPUTE_EVIDENCE']);
+    expect(AUDIT_TARGET_TYPES).toEqual(['USER', 'ORDER', 'CATEGORY', 'WEBHOOK_EVENT', 'OFFER', 'REVIEW', 'PAYOUT', 'REPORT', 'ITEM', 'DISPUTE_EVIDENCE', 'SESSION', 'TRUSTED_DEVICE']);
   });
 });
 
