@@ -90,6 +90,34 @@ class ItemServiceBlockExclusionTest {
   }
 
   @Test
+  void zeroFulltextFallbackKeepsTheBlockedSellerExclusion() throws Exception {
+    // Backlog #439: the LIKE fallback after a zero-total full-text
+    // result must carry the same blocked-seller exclusion — a short-word
+    // query must not resurrect a blocked seller's listing.
+    Connection connection = mock(Connection.class);
+    DatabaseMetaData metaData = mock(DatabaseMetaData.class);
+    when(dataSource.getConnection()).thenReturn(connection);
+    when(connection.getMetaData()).thenReturn(metaData);
+    when(metaData.getDatabaseProductName()).thenReturn("MySQL");
+    when(blocks.findBlockedIdsByBlockerId(7L)).thenReturn(List.of(99L));
+    when(items.findIdsByFulltextExcludingSellers(eq(null), eq("tv"), eq(null),
+        eq(null), eq(List.of(99L)), any(Pageable.class)))
+        .thenReturn(new PageImpl<>(List.of(), PageRequest.of(0, 20), 0));
+    when(items.findListViewFilteredExcludingSellers(eq(null), eq("tv"), eq(null),
+        eq(null), eq(List.of(99L)), any(Pageable.class)))
+        .thenReturn(new PageImpl<>(List.of(dto(1L, 5L)), PageRequest.of(0, 20), 1));
+    when(itemPhotos.findByItemIdInOrderByPositionAsc(any())).thenReturn(List.of());
+
+    Page<ItemDto> result = service().listItemsForCaller(
+        PageRequest.of(0, 20), null, "tv", null, null, null, 7L);
+
+    assertThat(result.getContent()).extracting(ItemDto::id).containsExactly(1L);
+    verify(items).findListViewFilteredExcludingSellers(eq(null), eq("tv"), eq(null),
+        eq(null), eq(List.of(99L)), any(Pageable.class));
+    verify(items, never()).findListViewFiltered(any(), any(), any(), any(), any());
+  }
+
+  @Test
   void callerWithNoBlocksKeepsTheOriginalQueries() {
     when(blocks.findBlockedIdsByBlockerId(7L)).thenReturn(List.of());
     when(items.findListViewFiltered(eq(null), eq(null), eq(null), eq(null),

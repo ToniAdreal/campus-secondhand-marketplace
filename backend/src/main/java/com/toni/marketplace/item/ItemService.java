@@ -141,7 +141,9 @@ public class ItemService {
    *   <li>MySQL — {@code MATCH(title, description) AGAINST (? IN NATURAL
    *       LANGUAGE MODE)} served by the FULLTEXT index (Flyway
    *       {@code db/vendor/mysql/V15__item_fulltext_index.sql}), results
-   *       relevance-ordered.
+   *       relevance-ordered; a zero-total result falls back to the LIKE
+   *       path (backlog #439), because MATCH ignores sub-{@code
+   *       ft_min_word_len} words and stopwords.
    *   <li>Anything else (local H2) — the original case-insensitive
    *       leading-wildcard LIKE ({@link ItemRepository#findListViewFiltered}).
    * </ul>
@@ -352,9 +354,29 @@ public class ItemService {
                                  List<Long> blockedSellerIds) {
     String canonicalSort = validatePriceRangeAndSort(minPriceCents, maxPriceCents, sort);
     if (isMySql() && keyword != null && !keyword.isBlank()) {
-      return searchFulltext(pageable, categoryId, keyword.trim(),
+      Page<ItemDto> fulltext = searchFulltext(pageable, categoryId, keyword.trim(),
           minPriceCents, maxPriceCents, canonicalSort, blockedSellerIds);
+      if (fulltext.getTotalElements() > 0) {
+        return fulltext;
+      }
+      // Zero-result fallback (backlog #439): natural-language MATCH
+      // ignores words shorter than ft_min_word_len and stopwords, so a
+      // query made only of those ("car", "tv", "ps5") matches nothing
+      // even when listings exist. Only a zero-total full-text result
+      // falls back to the LIKE path (same filters, same blocked-seller
+      // exclusion, same price/sort handling) — a non-empty result keeps
+      // relevance ordering untouched, and a beyond-the-end page of a
+      // non-empty result (empty content, positive total) never falls
+      // back into a duplicate LIKE listing.
     }
+    return listLike(pageable, categoryId, keyword, minPriceCents, maxPriceCents,
+        canonicalSort, blockedSellerIds);
+  }
+
+  /** The LIKE browse path, shared by non-MySQL databases and the #439 fallback. */
+  private Page<ItemDto> listLike(Pageable pageable, Long categoryId, String keyword,
+                                 Long minPriceCents, Long maxPriceCents,
+                                 String canonicalSort, List<Long> blockedSellerIds) {
     Pageable sorted = PageRequest.of(pageable.getPageNumber(), pageable.getPageSize(),
         sortFor(canonicalSort));
     Page<ItemDto> page = blockedSellerIds.isEmpty()

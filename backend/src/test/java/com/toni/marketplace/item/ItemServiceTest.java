@@ -141,6 +141,45 @@ class ItemServiceTest {
   }
 
   @Test
+  void listItems_mysql_zeroFulltext_fallsBackToLike() throws Exception {
+    // Backlog #439: a query of only sub-ft_min_word_len words ("ps5")
+    // matches nothing in natural-language MATCH even when a listing
+    // exists — the zero-total full-text result falls back to LIKE with
+    // the same category/price filters.
+    stubDatabaseProduct("MySQL");
+    Pageable pageable = PageRequest.of(0, 20);
+    when(items.findIdsByFulltext(eq(7L), eq("ps5"), eq(500L), eq(5000L), any(Pageable.class)))
+        .thenReturn(new PageImpl<>(List.of(), PageRequest.of(0, 20), 0));
+    ItemDto console = dto(3L, "PS5 console");
+    when(items.findListViewFiltered(eq(7L), eq("ps5"), eq(500L), eq(5000L), any(Pageable.class)))
+        .thenReturn(new PageImpl<>(List.of(console), PageRequest.of(0, 20), 1));
+    when(itemPhotos.findByItemIdInOrderByPositionAsc(List.of(3L))).thenReturn(List.of());
+
+    Page<ItemDto> result = service.listItems(pageable, 7L, "ps5", 500L, 5000L, null);
+
+    assertThat(result.getContent()).extracting(ItemDto::id).containsExactly(3L);
+    assertThat(result.getTotalElements()).isEqualTo(1);
+    verify(items).findListViewFiltered(eq(7L), eq("ps5"), eq(500L), eq(5000L),
+        any(Pageable.class));
+  }
+
+  @Test
+  void listItems_mysql_beyondEndPage_neverFallsBackToLike() throws Exception {
+    // Empty content with a positive total is a beyond-the-end page of a
+    // real result set, not a zero-result search — falling back would
+    // serve a duplicate LIKE listing under a different ordering.
+    stubDatabaseProduct("MySQL");
+    when(items.findIdsByFulltext(eq(null), eq("bike"), eq(null), eq(null), any(Pageable.class)))
+        .thenReturn(new PageImpl<>(List.of(), PageRequest.of(5, 20), 42));
+
+    Page<ItemDto> result = service.listItems(PageRequest.of(5, 20), null, "bike");
+
+    assertThat(result.getContent()).isEmpty();
+    assertThat(result.getTotalElements()).isEqualTo(42);
+    verify(items, never()).findListViewFiltered(any(), any(), any(), any(), any());
+  }
+
+  @Test
   void listItems_mysql_blankKeyword_staysOnLikePath() throws Exception {
     stubDatabaseProduct("MySQL");
     Pageable pageable = PageRequest.of(0, 20);
@@ -175,10 +214,15 @@ class ItemServiceTest {
     Pageable pageable = PageRequest.of(0, 20);
     when(items.findIdsByFulltext(eq(null), eq("bike"), eq(500L), eq(5000L), any(Pageable.class)))
         .thenReturn(new PageImpl<>(List.of(), PageRequest.of(0, 20), 0));
+    // Zero-total full-text falls back to LIKE (#439) with the same bounds.
+    when(items.findListViewFiltered(eq(null), eq("bike"), eq(500L), eq(5000L), any(Pageable.class)))
+        .thenReturn(new PageImpl<>(List.of()));
 
     service.listItems(pageable, null, "bike", 500L, 5000L, null);
 
     verify(items).findIdsByFulltext(eq(null), eq("bike"), eq(500L), eq(5000L),
+        any(Pageable.class));
+    verify(items).findListViewFiltered(eq(null), eq("bike"), eq(500L), eq(5000L),
         any(Pageable.class));
   }
 
@@ -189,6 +233,9 @@ class ItemServiceTest {
     when(items.findIdsByFulltextPriceAsc(eq(null), eq("bike"), eq(null), eq(null),
         any(Pageable.class)))
         .thenReturn(new PageImpl<>(List.of(), PageRequest.of(0, 20), 0));
+    // Zero-total full-text falls back to LIKE (#439), price sort kept.
+    when(items.findListViewFiltered(eq(null), eq("bike"), eq(null), eq(null), any(Pageable.class)))
+        .thenReturn(new PageImpl<>(List.of()));
 
     service.listItems(pageable, null, "bike", null, null, "price-asc");
 
