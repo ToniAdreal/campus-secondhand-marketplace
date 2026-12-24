@@ -130,7 +130,9 @@ describe('session hooks (backlog #395)', () => {
     expect(getSpy).toHaveBeenCalledWith('/auth/login-history', {
       params: { page: 0, size: 20 },
     });
-    expect(result.current.data).toEqual(historyPage);
+    // infinite list (backlog #440): the first page sits in pages[0]
+    expect(result.current.data?.pages).toEqual([historyPage]);
+    expect(result.current.hasNextPage).toBe(false);
   });
 
   it('useLoginHistory(false) fires no request while disabled', async () => {

@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, setAccessToken } from './client';
 import type { ApiResponse, Page } from './items';
 import { t } from '../locale';
@@ -769,8 +769,8 @@ export interface LoginEvent {
  * GET /api/auth/login-history. The caller's own recorded login outcomes,
  * newest first, as one page of the shared Page envelope. Only rows that
  * belong to the caller are ever returned — unknown-identifier rows have
- * no owner and are never exposed here. The page renders the first page
- * (20 rows) only; there is deliberately no "load more" in v1.
+ * no owner and are never exposed here. The sessions page stitches pages
+ * (20 rows each) behind a "Load more" button (backlog #440).
  *
  * Throws the ApiError on failure (401 when no session exists).
  */
@@ -792,11 +792,19 @@ export const sessionKeys = {
   trustedDevices: () => [...sessionKeys.all, 'trusted-devices'] as const,
 };
 
-/** GET /api/auth/login-history as a query (first page only — see getLoginHistory); disabled for anonymous visitors so no request fires before the login bounce. */
+/**
+ * GET /api/auth/login-history as an infinite list (backlog #440): the
+ * sessions page appends older pages below the newest page behind a
+ * "Load more" button, stopping when the server says there are no more
+ * (number+1 >= totalPages). Disabled for anonymous visitors so no
+ * request fires before the login bounce.
+ */
 export function useLoginHistory(enabled = true) {
-  return useQuery({
+  return useInfiniteQuery({
     queryKey: sessionKeys.loginHistory(),
-    queryFn: () => getLoginHistory(),
+    queryFn: ({ pageParam = 0 }) => getLoginHistory(pageParam),
+    getNextPageParam: (lastPage) =>
+      lastPage.number + 1 < lastPage.totalPages ? lastPage.number + 1 : undefined,
     enabled,
   });
 }

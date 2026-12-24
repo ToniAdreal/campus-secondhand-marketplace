@@ -374,6 +374,49 @@ describe('SessionsPage', () => {
     expect(useAuthStore.getState().user).toEqual(user);
   });
 
+  it('"Load more" appends the older login-history page; the control hides at the last page (backlog #440)', async () => {
+    const olderEvent: LoginEvent = {
+      id: 9,
+      outcome: 'LOCKED',
+      identifier: 'toni',
+      ipAddress: '192.0.2.9',
+      userAgent: 'OlderBrowser/1.0',
+      createdAt: '2026-10-01T01:00:00Z',
+    };
+    getSpy.mockImplementation(((path: string, config?: { params?: { page?: number } }) => {
+      if (path === '/auth/login-history') {
+        const page = config?.params?.page ?? 0;
+        return Promise.resolve(
+          envelope(
+            page === 0
+              ? { content: [successEvent], totalElements: 2, totalPages: 2, number: 0 }
+              : { content: [olderEvent], totalElements: 2, totalPages: 2, number: 1 },
+          ),
+        );
+      }
+      if (path === '/auth/trusted-devices') {
+        return Promise.resolve(envelope([]));
+      }
+      return Promise.resolve(envelope([currentSession]));
+    }) as never);
+    renderAt('/settings/sessions');
+
+    // first page renders newest-first; the older row is not there yet
+    await waitFor(() => expect(screen.getByText('SUCCESS')).toBeTruthy());
+    expect(screen.queryByText('LOCKED')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+
+    // second page appends below and the control disappears at the end
+    await waitFor(() => expect(screen.getByText('LOCKED')).toBeTruthy());
+    expect(getSpy).toHaveBeenCalledWith('/auth/login-history', {
+      params: { page: 1, size: 20 },
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull(),
+    );
+  });
+
   it('shows the login-history empty state when no attempt was recorded', async () => {
     mockGets([]);
     renderAt('/settings/sessions');

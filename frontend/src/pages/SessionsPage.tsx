@@ -46,7 +46,8 @@ import StepUpModal from '../components/StepUpModal';
  * Below the sessions list, a "Login history" section (backlog #171)
  * renders the caller's recorded login outcomes from
  * GET /api/auth/login-history — outcome, device, IP and time, newest
- * first, first page only. It is the user's own sign-in evidence:
+ * first, with a "Load more" control paging older attempts in below
+ * (backlog #440). It is the user's own sign-in evidence:
  * failed attempts appear here even though they answered 401/423,
  * because the backend records them in their own transaction.
  *
@@ -125,6 +126,11 @@ export default function SessionsPage() {
 
   const list = sessions.data ?? [];
   const trustedList = (trustedDevices.data ?? []).filter(isTrustedDeviceRow);
+  // Login-history pages stitch newest-first (backlog #440): older pages
+  // append below, so the newest attempt stays anchored at the top.
+  const loginEvents = (loginHistory.data?.pages ?? []).flatMap(
+    (page) => page.content ?? [],
+  );
 
   function attemptRevokeOthers(isRetry: boolean) {
     setRevokeError(null);
@@ -345,14 +351,14 @@ export default function SessionsPage() {
           {describeSessionError(loginHistory.error)}
         </p>
       )}
-      {loginHistory.isSuccess && (loginHistory.data.content ?? []).length === 0 && (
+      {loginHistory.isSuccess && loginEvents.length === 0 && (
         <div className="rounded-lg bg-white p-6 text-center shadow-sm">
           <p className="text-neutral-600">No login history yet.</p>
         </div>
       )}
-      {(loginHistory.data?.content ?? []).length > 0 && (
+      {loginEvents.length > 0 && (
         <ul className="space-y-3">
-          {(loginHistory.data?.content ?? []).map((event) => (
+          {loginEvents.map((event) => (
             <li key={event.id} className="rounded-lg bg-white p-4 shadow-sm">
               <p className="font-medium">{event.outcome}</p>
               <p className="mt-1 text-sm text-neutral-500">
@@ -367,6 +373,16 @@ export default function SessionsPage() {
             </li>
           ))}
         </ul>
+      )}
+      {loginHistory.hasNextPage && (
+        <button
+          type="button"
+          onClick={() => void loginHistory.fetchNextPage()}
+          disabled={loginHistory.isFetchingNextPage}
+          className="mt-4 rounded bg-neutral-800 px-5 py-2 text-sm font-medium text-white hover:bg-neutral-700 disabled:opacity-50"
+        >
+          {loginHistory.isFetchingNextPage ? 'Loading…' : 'Load more'}
+        </button>
       )}
       <p className="mt-4 text-sm">
         <Link to="/settings" className="text-blue-600 hover:underline">
