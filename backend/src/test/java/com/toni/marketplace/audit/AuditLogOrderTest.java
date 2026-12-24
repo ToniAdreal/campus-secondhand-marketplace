@@ -282,6 +282,45 @@ class AuditLogOrderTest {
   }
 
   @Test
+  void handoverRegenerateWritesExactlyOneRow_andRefusalsWriteNone() throws Exception {
+    User seller = newUser("seller");
+    User buyer = newUser("buyer");
+    long orderId = paidOrder(seller, buyer);
+
+    // Backlog #438: a rotation that actually changes the code appends
+    // exactly one row, actor = the regenerating buyer. The mint is
+    // random over 10^6 codes and a coincidentally identical re-mint is
+    // the documented no-row case, so regenerate until a row lands
+    // (each call adds at most one; ten identical mints in a row is
+    // not a plausible flake) and pin actor + timestamp on it.
+    List<AuditLog> rows = List.of();
+    for (int attempt = 0; attempt < 10 && rows.isEmpty(); attempt++) {
+      mockMvc.perform(post("/api/orders/{id}/handover-code/regenerate", orderId)
+              .header("Authorization", "Bearer " + token(buyer)))
+          .andExpect(status().isOk());
+      rows = rowsFor(orderId, AuditAction.HANDOVER_CODE_REGENERATED);
+    }
+    assertThat(rows).hasSize(1);
+    assertThat(rows.get(0).getActorUserId()).isEqualTo(buyer.getId());
+    assertThat(rows.get(0).getCreatedAt()).isNotNull();
+
+    // Non-buyer refusal (403) writes no row.
+    int before = rowsFor(orderId, AuditAction.HANDOVER_CODE_REGENERATED).size();
+    mockMvc.perform(post("/api/orders/{id}/handover-code/regenerate", orderId)
+            .header("Authorization", "Bearer " + token(seller)))
+        .andExpect(status().isForbidden());
+    assertThat(rowsFor(orderId, AuditAction.HANDOVER_CODE_REGENERATED)).hasSize(before);
+
+    // Non-PAID refusal (422) writes no row.
+    long pendingId = createdOrder(seller, buyer);
+    mockMvc.perform(post("/api/orders/{id}/handover-code/regenerate", pendingId)
+            .header("Authorization", "Bearer " + token(buyer)))
+        .andExpect(status().isUnprocessableEntity());
+    assertThat(rowsFor(pendingId, AuditAction.HANDOVER_CODE_REGENERATED)).isEmpty();
+    assertThat(rowsFor(pendingId)).isEmpty();
+  }
+
+  @Test
   void adminReadEndpointFiltersOnBothNewActions() throws Exception {
     User seller = newUser("seller");
     User buyer = newUser("buyer");

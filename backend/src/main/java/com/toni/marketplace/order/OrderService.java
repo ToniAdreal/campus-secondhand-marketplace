@@ -1287,6 +1287,10 @@ public class OrderService {
    * Backlog #234: regeneration restamps the expiry (now + ttl), so a
    * code regenerated after expiry carries a fresh lifetime — it is
    * the recovery path for an expired code, not just a lost one.
+   * Backlog #438: a regeneration that actually rotates the code writes
+   * a {@code HANDOVER_CODE_REGENERATED} audit row (actor = the buyer,
+   * target = the order) in the same transaction; refused calls and a
+   * coincidentally identical re-mint write none.
    */
   @Transactional
   public OrderDto regenerateHandoverCode(Long buyerId, Long orderId) {
@@ -1302,9 +1306,17 @@ public class OrderService {
           "order is " + order.getStatus() + ", a handover code can only be "
               + "regenerated while the order is PAID");
     }
+    String previousHash = order.getHandoverCodeHash();
     String code = mintHandoverCode(order);
     OrderDto dto = OrderDto.from(orders.save(order), code);
     orders.flush();
+    // Backlog #438: audit after the flush, inside this transaction — a
+    // rolled-back regeneration leaves no row. A mint that coincidentally
+    // re-issues the identical code rotated nothing, so it writes none.
+    if (!handoverHash(code).equals(previousHash)) {
+      audit().record(buyerId, AuditAction.HANDOVER_CODE_REGENERATED,
+          AuditTargetType.ORDER, orderId);
+    }
     return dto;
   }
 

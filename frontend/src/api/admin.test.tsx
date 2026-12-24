@@ -159,6 +159,7 @@ describe('admin query keys', () => {
       'ORDER_SHIPPED',
       'ORDER_RECEIPT_CONFIRMED',
       'ORDER_REFUNDED',
+      'HANDOVER_CODE_REGENERATED',
       'OFFER_ACCEPTED',
       'OFFER_DECLINED',
       'OFFER_COUNTERED',

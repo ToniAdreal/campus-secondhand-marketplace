@@ -182,6 +182,20 @@ public enum AuditAction {
   /** A seller (or ADMIN) refunded a PAID order ({@code OrderService.refund}). */
   ORDER_REFUNDED,
   /**
+   * The buyer regenerated the order's handover code
+   * ({@code OrderService.regenerateHandoverCode}, backlog #438). Actor
+   * is the regenerating buyer; target is the order. Regeneration
+   * invalidates the only live code and clears the five-failure lock,
+   * so a rotation forced by a seller-side guessing streak is visible
+   * in the trail alongside the pay/complete/refund transitions around
+   * it. The audit table carries no payload column, so neither the old
+   * nor the new code (nor their hashes) is stored here. A refused
+   * regeneration (non-buyer 403, non-PAID order 422) writes no row,
+   * and a mint that coincidentally re-issues the identical code
+   * writes none either — nothing rotated.
+   */
+  HANDOVER_CODE_REGENERATED,
+  /**
    * An ADMIN marked a PAYABLE seller payout PAID
    * ({@code SellerPayoutService.markPaidByAdmin}, backlog #390). Actor is
    * the acting ADMIN; target is the payout row. The hourly sweep's own
